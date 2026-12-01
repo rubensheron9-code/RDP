@@ -1,5 +1,5 @@
 
-name: RDP + AnyDesk Remote Windows
+name: Windows RDP and AnyDesk
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  secure-rdp:
+  remote-desktop:
     runs-on: windows-latest
     timeout-minutes: 360
 
@@ -17,7 +17,9 @@ jobs:
 
     steps:
 
+      # ====================================
       # 1. CHECK WINDOWS
+      # ====================================
 
       - name: Check Windows
         shell: pwsh
@@ -26,7 +28,9 @@ jobs:
           Get-ComputerInfo |
             Select-Object WindowsProductName, WindowsVersion
 
+      # ====================================
       # 2. CONFIGURE RDP
+      # ====================================
 
       - name: Configure RDP
         shell: pwsh
@@ -64,7 +68,9 @@ jobs:
 
           Write-Host "RDP configured."
 
+      # ====================================
       # 3. CREATE ADMIN ACCOUNT
+      # ====================================
 
       - name: Create Admin Account
         shell: pwsh
@@ -107,9 +113,11 @@ jobs:
             -Member $username `
             -ErrorAction SilentlyContinue
 
-          Write-Host "Admin account ready."
+          Write-Host "Admin account configured."
 
+      # ====================================
       # 4. INSTALL TAILSCALE
+      # ====================================
 
       - name: Install Tailscale
         shell: pwsh
@@ -139,7 +147,9 @@ jobs:
 
           Write-Host "Tailscale installed."
 
+      # ====================================
       # 5. CONNECT TAILSCALE
+      # ====================================
 
       - name: Connect Tailscale
         shell: pwsh
@@ -181,7 +191,9 @@ jobs:
 
           Write-Host "Tailscale connected."
 
+      # ====================================
       # 6. DOWNLOAD ANYDESK
+      # ====================================
 
       - name: Download AnyDesk
         shell: pwsh
@@ -201,7 +213,9 @@ jobs:
 
           Write-Host "AnyDesk downloaded."
 
+      # ====================================
       # 7. INSTALL ANYDESK
+      # ====================================
 
       - name: Install AnyDesk
         shell: pwsh
@@ -211,7 +225,7 @@ jobs:
 
           $installPath = "${env:ProgramFiles(x86)}\AnyDesk"
 
-          Start-Process `
+          $process = Start-Process `
             -FilePath $downloadPath `
             -ArgumentList @(
               "--install",
@@ -220,19 +234,26 @@ jobs:
               "--silent",
               "--create-shortcuts"
             ) `
-            -Wait
+            -Wait `
+            -PassThru
+
+          if ($process.ExitCode -ne 0) {
+            throw "AnyDesk installer returned exit code $($process.ExitCode)."
+          }
 
           $anydeskExe = Join-Path $installPath "AnyDesk.exe"
 
           if (!(Test-Path $anydeskExe)) {
-            throw "AnyDesk installation failed."
+            throw "AnyDesk executable missing."
           }
 
           Remove-Item $downloadPath -Force
 
           Write-Host "AnyDesk installed."
 
+      # ====================================
       # 8. CONFIGURE ANYDESK
+      # ====================================
 
       - name: Configure AnyDesk
         shell: pwsh
@@ -240,32 +261,47 @@ jobs:
 
           $anydeskExe = "${env:ProgramFiles(x86)}\AnyDesk\AnyDesk.exe"
 
-          $anydeskPassword = "RuXUh44_44"
+          if (!(Test-Path $anydeskExe)) {
+            throw "AnyDesk executable not found."
+          }
 
           & $anydeskExe --start
 
-          Start-Sleep -Seconds 10
-
-          $anydeskPassword |
-            & $anydeskExe --set-password _unattended_access
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "AnyDesk password configuration failed."
-          }
+          Start-Sleep -Seconds 15
 
           $anydeskID = (
             & $anydeskExe --get-id 2>&1 | Out-String
           ).Trim()
 
-          if (!$anydeskID) {
-            throw "AnyDesk ID unavailable."
+          Write-Host "AnyDesk ID: $anydeskID"
+
+          if ($LASTEXITCODE -ne 0 -or !$anydeskID) {
+            throw "Could not retrieve AnyDesk ID."
           }
 
           "ANYDESK_ID=$anydeskID" >> $env:GITHUB_ENV
 
-          Write-Host "AnyDesk configured."
+          # Set unattended password
+          $password = "RuXUh44_44"
 
+          $output = $password |
+            & $anydeskExe --set-password _unattended_access 2>&1
+
+          $exitCode = $LASTEXITCODE
+
+          Write-Host "AnyDesk password command exit code: $exitCode"
+          Write-Host "AnyDesk diagnostic output: $output"
+
+          if ($exitCode -ne 0) {
+            Write-Warning "AnyDesk password configuration was not confirmed."
+          }
+          else {
+            Write-Host "AnyDesk password command succeeded."
+          }
+
+      # ====================================
       # 9. VERIFY RDP
+      # ====================================
 
       - name: Verify RDP
         shell: pwsh
@@ -285,14 +321,18 @@ jobs:
 
           Write-Host "RDP is responding."
 
-      # 10. DISPLAY CONNECTION INFORMATION
+      # ====================================
+      # 10. DISPLAY CONNECTION DETAILS
+      # ====================================
 
       - name: Display Connection Information
         shell: pwsh
         run: |
 
           Write-Host ""
-          Write-Host "========== REMOTE ACCESS =========="
+          Write-Host "================================="
+          Write-Host "      REMOTE WINDOWS ACCESS"
+          Write-Host "================================="
 
           Write-Host "RDP ADDRESS: $env:TAILSCALE_IP"
           Write-Host "RDP USERNAME: admin"
@@ -303,10 +343,10 @@ jobs:
           Write-Host "ANYDESK ID: $env:ANYDESK_ID"
           Write-Host "ANYDESK PASSWORD: RuXUh44_44"
 
-          Write-Host "==================================="
+          Write-Host "================================="
 
           @"
-          # Remote Access
+          # Remote Windows Access
 
           RDP Address: $env:TAILSCALE_IP
 
@@ -319,17 +359,19 @@ jobs:
           AnyDesk Password: RuXUh44_44
           "@ | Out-File $env:GITHUB_STEP_SUMMARY -Append
 
+      # ====================================
       # 11. KEEP RUNNING
+      # ====================================
 
       - name: Maintain Connection
         shell: pwsh
         run: |
 
-          Write-Host "Remote desktop is running."
+          Write-Host "Remote desktop environment running."
 
           while ($true) {
 
-            Write-Host "[$(Get-Date)] Remote desktop active."
+            Write-Host "[$(Get-Date)] Windows runner active."
 
             Start-Sleep -Seconds 60
 
