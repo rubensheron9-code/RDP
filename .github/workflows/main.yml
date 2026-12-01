@@ -1,113 +1,323 @@
-name: RDP
+
+name: Secure Windows RDP + AnyDesk
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 360
+
+    env:
+      TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
 
     steps:
-      - name: Configure Core RDP Settings
+
+      # -----------------------------------------
+      # 1. CHECK ENVIRONMENT
+      # -----------------------------------------
+
+      - name: Check Windows Environment
+        shell: pwsh
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
+          Write-Host "Windows environment:"
+          Get-ComputerInfo |
+            Select-Object WindowsProductName, WindowsVersion
 
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          
-          # For testing, allow any incoming connection on port 3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
+          Write-Host "Architecture:"
+          $env:PROCESSOR_ARCHITECTURE
 
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
-          Restart-Service -Name TermService -Force
+      # -----------------------------------------
+      # 2. CONFIGURE REMOTE DESKTOP
+      # -----------------------------------------
 
-      - name: Create RDP User with Secure Password
+      - name: Configure RDP
+        shell: pwsh
         run: |
-          Add-Type -AssemblyName System.Security
-          $charSet = @{
-              Upper   = [char[]](65..90)      # A-Z
-              Lower   = [char[]](97..122)     # a-z
-              Number  = [char[]](48..57)      # 0-9
-              Special = ([char[]](33..47) + [char[]](58..64) +
-                         [char[]](91..96) + [char[]](123..126)) # Special characters
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' `
+            -Value 0
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' `
+            -Value 1
+
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' `
+            -ErrorAction SilentlyContinue
+
+          # Restrict the RDP firewall rule to Tailscale addresses
+          Get-NetFirewallRule -DisplayName 'RDP-Tailscale' `
+            -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          New-NetFirewallRule `
+            -DisplayName 'RDP-Tailscale' `
+            -Direction Inbound `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress '100.64.0.0/10' `
+            -Action Allow `
+            -Profile Any
+
+          Restart-Service TermService -Force
+
+          Write-Host "RDP configured with NLA enabled."
+
+      # -----------------------------------------
+      # 3. CREATE RDP ACCOUNT
+      # -----------------------------------------
+
+      - name: Create RDP User
+        shell: pwsh
+        run: |
+
+          if (-not $env:RDP_PASSWORD) {
+            throw "Missing GitHub secret RDP_PASSWORD"
           }
-          $rawPassword = @()
-          $rawPassword += $charSet.Upper | Get-Random -Count 4
-          $rawPassword += $charSet.Lower | Get-Random -Count 4
-          $rawPassword += $charSet.Number | Get-Random -Count 4
-          $rawPassword += $charSet.Special | Get-Random -Count 4
-          $password = -join ($rawPassword | Sort-Object { Get-Random })
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-          
-          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
-          
-          if (-not (Get-LocalUser -Name "RDP")) {
-              Write-Error "User creation failed"
-              exit 1
+
+          $securePass = ConvertTo-SecureString `
+            $env:RDP_PASSWORD -AsPlainText -Force
+
+          $existing = Get-LocalUser -Name 'RDP' `
+            -ErrorAction SilentlyContinue
+
+          if ($existing) {
+            Set-LocalUser -Name 'RDP' -Password $securePass
           }
+          else {
+            New-LocalUser `
+              -Name 'RDP' `
+              -Password $securePass `
+              -AccountNeverExpires
+          }
+
+          Add-LocalGroupMember `
+            -Group 'Remote Desktop Users' `
+            -Member 'RDP' `
+            -ErrorAction SilentlyContinue
+
+          Write-Host "RDP account ready."
+
+      # -----------------------------------------
+      # 4. INSTALL TAILSCALE
+      # -----------------------------------------
 
       - name: Install Tailscale
+        shell: pwsh
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP	ailscale.msi"
-          
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+
+          $installer = Join-Path $env:TEMP "tailscale.msi"
+
+          Invoke-WebRequest `
+            -Uri $url `
+            -OutFile $installer
+
+          $process = Start-Process msiexec.exe `
+            -ArgumentList "/i", "`"$installer`"", "/quiet", "/norestart" `
+            -Wait -PassThru
+
+          if ($process.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed: $($process.ExitCode)"
+          }
+
+          Remove-Item $installer -Force
+
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (!(Test-Path $tsExe)) {
+            throw "Tailscale executable not found."
+          }
+
+          Write-Host "Tailscale installed."
+
+      # -----------------------------------------
+      # 5. CONNECT TAILSCALE
+      # -----------------------------------------
 
       - name: Establish Tailscale Connection
+        shell: pwsh
         run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
-          & "$env:ProgramFiles\Tailscale	ailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-          
-          # Wait for Tailscale to assign an IP
+
+          if (-not $env:TAILSCALE_AUTH_KEY) {
+            throw "Missing TAILSCALE_AUTH_KEY secret."
+          }
+
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          & $tsExe up `
+            "--authkey=$env:TAILSCALE_AUTH_KEY" `
+            "--hostname=gh-rdp-$env:GITHUB_RUN_ID"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed."
+          }
+
           $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale	ailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
+
+          for ($i = 0; $i -lt 20; $i++) {
+            $tsIP = (& $tsExe ip -4 2>$null | Select-Object -First 1)
+
+            if ($tsIP) {
+              break
+            }
+
+            Start-Sleep -Seconds 5
           }
-          
+
           if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
+            throw "Tailscale IP was not assigned."
           }
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-      
-      - name: Verify RDP Accessibility
+
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+          Write-Host "Tailscale connected."
+          Write-Host "Tailscale IP: $tsIP"
+
+      # -----------------------------------------
+      # 6. DOWNLOAD AND INSTALL ANYDESK
+      # -----------------------------------------
+
+      - name: Download and Install AnyDesk
+        shell: pwsh
         run: |
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
-          if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
-              exit 1
+
+          $downloadUrl = "https://download.anydesk.com/AnyDesk.exe"
+
+          $downloadPath = Join-Path $env:TEMP "AnyDesk.exe"
+
+          $installPath = "${env:ProgramFiles(x86)}\AnyDesk"
+
+          Write-Host "Downloading AnyDesk..."
+
+          Invoke-WebRequest `
+            -Uri $downloadUrl `
+            -OutFile $downloadPath
+
+          if (!(Test-Path $downloadPath)) {
+            throw "AnyDesk download failed."
           }
-          Write-Host "TCP connectivity successful!"
+
+          Write-Host "Installing AnyDesk..."
+
+          $process = Start-Process `
+            -FilePath $downloadPath `
+            -ArgumentList @(
+              "--install",
+              "`"$installPath`"",
+              "--silent",
+              "--start-with-win",
+              "--create-shortcuts"
+            ) `
+            -Wait `
+            -PassThru
+
+          $anydeskExe = Join-Path $installPath "AnyDesk.exe"
+
+          if (!(Test-Path $anydeskExe)) {
+            throw "AnyDesk installation failed."
+          }
+
+          # Start the AnyDesk background service
+          & $anydeskExe --start
+
+          Start-Sleep -Seconds 10
+
+          Write-Host "AnyDesk installed successfully."
+
+          # Retrieve AnyDesk ID
+          $anydeskID = (& $anydeskExe --get-id | Out-String).Trim()
+
+          if ($anydeskID) {
+            "ANYDESK_ID=$anydeskID" >> $env:GITHUB_ENV
+            Write-Host "AnyDesk ID: $anydeskID"
+          }
+
+          Remove-Item $downloadPath -Force
+
+      # -----------------------------------------
+      # 7. VERIFY RDP
+      # -----------------------------------------
+
+      - name: Verify RDP
+        shell: pwsh
+        run: |
+
+          Write-Host "Checking RDP service..."
+
+          Get-Service TermService
+
+          if ((Get-Service TermService).Status -ne 'Running') {
+            throw "RDP service is not running."
+          }
+
+          Write-Host "Checking port 3389..."
+
+          $result = Test-NetConnection `
+            -ComputerName 127.0.0.1 `
+            -Port 3389
+
+          if (-not $result.TcpTestSucceeded) {
+            throw "RDP port 3389 is not responding."
+          }
+
+          Write-Host "RDP is responding."
+
+      # -----------------------------------------
+      # 8. DISPLAY CONNECTION INFORMATION
+      # -----------------------------------------
+
+      - name: Display Connection Information
+        shell: pwsh
+        run: |
+
+          Write-Host ""
+          Write-Host "================================="
+          Write-Host "       REMOTE DESKTOP ACCESS"
+          Write-Host "================================="
+
+          Write-Host "RDP Address: $env:TAILSCALE_IP"
+          Write-Host "RDP Username: RDP"
+          Write-Host "RDP Password: Stored in GitHub Secrets"
+
+          Write-Host ""
+          Write-Host "AnyDesk ID: $env:ANYDESK_ID"
+
+          Write-Host "================================="
+
+          @"
+          ## Remote Desktop Information
+
+          - RDP Address: $env:TAILSCALE_IP
+          - RDP Username: RDP
+          - AnyDesk ID: $env:ANYDESK_ID
+
+          RDP password is stored in GitHub Secrets.
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      # -----------------------------------------
+      # 9. KEEP CONNECTION ALIVE
+      # -----------------------------------------
 
       - name: Maintain Connection
+        shell: pwsh
         run: |
-          Write-Host "`n=== RDP ACCESS ==="
-          Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
-          Write-Host "==================`n"
-          
-          # Keep runner active indefinitely (or until manually cancelled)
+
+          Write-Host "Remote desktop environment is running."
+
           while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
-              Start-Sleep -Seconds 300
+
+            Write-Host "[$(Get-Date)] RDP environment active."
+
+            Start-Sleep -Seconds 60
+
           }
